@@ -1,6 +1,8 @@
 """PlayToVec: encode a player's movement on one play into a fixed-size embedding.
 
-Input is the kinematic tensor from notebooks/DataTransformation.ipynb:
+Encoders: TCNEncoder (default) and GRUEncoder, selected by name through ENCODERS.
+
+Input is the kinematic tensor written by PlayToVec/preprocess.py:
     X    (B, T, C) float32, t = 0 at the snap, 10 Hz, zero-padded
     mask (B, T)    bool, True where a frame exists
 """
@@ -71,6 +73,83 @@ class GRUEncoder(nn.Module):
         last = h_n[-self.n_dirs:]  # top layer, all directions
         last = last.transpose(0, 1).reshape(x.shape[0], -1)  # (B, n_dirs * hidden_dim)
         return self.head(last)
+
+
+class _TemporalBlock(nn.Module):
+    """Residual block: two dilated non-causal 1D convs (same length), LayerNorm over channels, GELU, dropout."""
+
+    def __init__(self, channels: int, kernel_size: int, dilation: int, dropout: float):
+        super().__init__()
+        pad = (kernel_size - 1) // 2 * dilation
+        self.conv1 = nn.Conv1d(channels, channels, kernel_size, padding=pad, dilation=dilation)
+        self.conv2 = nn.Conv1d(channels, channels, kernel_size, padding=pad, dilation=dilation)
+        self.norm1 = nn.LayerNorm(channels)
+        self.norm2 = nn.LayerNorm(channels)
+        self.act = nn.GELU()
+        self.drop = nn.Dropout(dropout)
+
+    def _norm(self, norm: nn.LayerNorm, h: torch.Tensor) -> torch.Tensor:
+        return norm(h.transpose(1, 2)).transpose(1, 2)  # (B, C, T): normalize each frame over channels
+
+    def forward(self, h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+        """h: (B, C, T), m: (B, 1, T) float mask. Padded frames are re-zeroed so they never leak into valid ones."""
+        y = self.drop(self.act(self._norm(self.norm1, self.conv1(h)))) * m
+        y = self.drop(self.act(self._norm(self.norm2, self.conv2(y)))) * m
+        return (h + y) * m
+
+
+class TCNEncoder(nn.Module):
+    """1D temporal CNN over a masked movement track -> one embedding per track.
+
+    Each frame ([x * mask, mask], as in GRUEncoder) is projected to `hidden_dim` by a 1x1 conv,
+    then passed through `n_blocks` residual blocks with dilations 1, 2, 4, ... The convs are
+    non-causal: the whole track is known when encoding, so each frame sees both past and future.
+    Receptive field = 1 + 2 * (kernel_size - 1) * (2**n_blocks - 1) frames; the default
+    (k=3, 4 blocks) gives 61 frames, which covers the full 50-frame (5 s) track.
+
+    Frame features are pooled over valid frames only (masked mean and masked max,
+    concatenated) and projected to `embed_dim`. Mean pooling summarises the whole route;
+    max pooling keeps short events (the burst off the line, the break).
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 9,
+        hidden_dim: int = 128,
+        embed_dim: int = 64,
+        n_blocks: int = 4,
+        kernel_size: int = 3,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        assert kernel_size % 2 == 1, "kernel_size must be odd to keep the sequence length"
+        self.input_proj = nn.Conv1d(in_channels + 1, hidden_dim, kernel_size=1)  # +1 for the mask channel
+        self.blocks = nn.ModuleList(
+            [_TemporalBlock(hidden_dim, kernel_size, 2 ** i, dropout) for i in range(n_blocks)]
+        )
+        self.head = nn.Sequential(
+            nn.LayerNorm(2 * hidden_dim),
+            nn.Linear(2 * hidden_dim, embed_dim),
+        )
+        self.embed_dim = embed_dim
+        self.receptive_field = 1 + 2 * (kernel_size - 1) * (2 ** n_blocks - 1)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """x: (B, T, C), mask: (B, T) bool -> (B, embed_dim)."""
+        m = mask.unsqueeze(1).to(x.dtype)                        # (B, 1, T)
+        h = torch.cat([x.transpose(1, 2) * m, m], dim=1)         # (B, C + 1, T)
+        h = self.input_proj(h) * m
+        for block in self.blocks:
+            h = block(h, m)
+
+        n_valid = m.sum(-1).clamp(min=1)                         # (B, 1)
+        mean = h.sum(-1) / n_valid
+        mx = h.masked_fill(m == 0, float("-inf")).amax(-1)
+        mx = torch.where(torch.isfinite(mx), mx, torch.zeros_like(mx))  # empty tracks -> 0
+        return self.head(torch.cat([mean, mx], dim=-1))
+
+
+ENCODERS = {"gru": GRUEncoder, "tcn": TCNEncoder}
 
 
 class MLPFrameDecoder(nn.Module):

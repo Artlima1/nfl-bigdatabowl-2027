@@ -1,11 +1,14 @@
 """Evaluate a trained PlayToVec checkpoint and export embeddings.
 
-    python PlayToVec/eval.py                       # uses data/processed/playtovec/model.pt
-    python PlayToVec/eval.py --split val --mask-ratio 0.3
+    python PlayToVec/eval.py                                   # latest model from WandB
+    python PlayToVec/eval.py --ckpt wandb:playtovec-model:v3   # a specific version (or alias: tcn, gru)
+    python PlayToVec/eval.py --ckpt data/processed/playtovec/model.pt --no-wandb
 
-Writes, next to the checkpoint:
+Writes to --out-dir (default: the checkpoint's folder):
     metrics.json        masked-reconstruction loss, per-channel MSE/RMSE, error by frame
     embeddings.parquet  game_id, play_id, nfl_id, split, z_0..z_{E-1} for every tensor row
+Unless --no-wandb, this is an `eval` run in WandB that consumes the model artifact (lineage)
+and logs both files as the `playtovec-embeddings` artifact.
 The functions can also be imported from a notebook: evaluate, reconstruct, embed.
 """
 
@@ -24,7 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PlayToVec.models.PlayToVec import masked_recon_step  # noqa: E402
 from PlayToVec.utils.checkpoint import load_model  # noqa: E402
 from PlayToVec.utils.dataset import make_datasets, make_loader, sample_hidden_frames  # noqa: E402
-from PlayToVec.utils.paths import KIN_DIR, MODEL_DIR  # noqa: E402
+from PlayToVec.utils.paths import KIN_DIR  # noqa: E402
+from PlayToVec.utils.wandb_utils import EMB_ARTIFACT, MODEL_ARTIFACT, init_run, log_artifact, resolve_ckpt  # noqa: E402
 
 
 @torch.no_grad()
@@ -107,42 +111,71 @@ def embed(enc, X_norm: torch.Tensor, mask: torch.Tensor, batch_size: int = 2048,
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--ckpt", default=str(MODEL_DIR / "model.pt"))
+    p.add_argument("--ckpt", default=f"wandb:{MODEL_ARTIFACT}:latest", help="local path or wandb:<artifact>:<alias>")
     p.add_argument("--kin-dir", default=str(KIN_DIR))
+    p.add_argument("--out-dir", default=None, help="default: the checkpoint's folder")
     p.add_argument("--split", default="test", choices=["train", "val", "test"])
     p.add_argument("--mask-ratio", type=float, default=0.5)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--no-wandb", action="store_true", help="don't track the run or upload the embeddings")
     args = p.parse_args(argv)
 
-    enc, dec, ck = load_model(args.ckpt, args.device)
-    data = make_datasets(args.kin_dir, **ck["data_config"])
-    for s, idx in ck["splits"].items():
-        assert np.array_equal(data["splits"][s], idx), f"{s} split differs from the one used in training"
-    assert torch.allclose(data["stats"].mean, ck["stats"]["mean"]), "normalization stats differ from training"
-    out_dir = path.dirname(args.ckpt)
+    run = init_run("eval", {"ckpt": args.ckpt, "split": args.split, "mask_ratio": args.mask_ratio},
+                   enabled=not args.no_wandb)
+    try:
+        ckpt_path, model_art = resolve_ckpt(args.ckpt, run)
+        enc, dec, ck = load_model(ckpt_path, args.device)
+        run.config.update({"model_artifact": model_art, **ck.get("train_config", {})}, allow_val_change=True)
+        data = make_datasets(args.kin_dir, **ck["data_config"])
+        for s, idx in ck["splits"].items():
+            assert np.array_equal(data["splits"][s], idx), f"{s} split differs from the one used in training"
+        assert torch.allclose(data["stats"].mean, ck["stats"]["mean"]), "normalization stats differ from training"
+        out_dir = args.out_dir or path.dirname(ckpt_path)
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
 
-    m = evaluate(enc, dec, data, args.split, args.mask_ratio, device=args.device)
-    metrics = {
-        "split": args.split,
-        "mask_ratio": args.mask_ratio,
-        "loss": m["loss"],
-        "mse_norm": m["mse_norm"].round(5).to_dict(),
-        "rmse": m["rmse"].round(5).to_dict(),
-        "mse_by_frame": [round(float(v), 5) for v in m["mse_by_frame"]],
-    }
-    with open(path.join(out_dir, "metrics.json"), "w") as f:
-        json.dump(metrics, f, indent=2)
-    print(f"{args.split} loss {m['loss']:.4f}  (mean predictor ~ 1.0)")
-    print(pd.DataFrame({"mse_norm": m["mse_norm"], "rmse": m["rmse"]}).round(4).to_string())
+        m = evaluate(enc, dec, data, args.split, args.mask_ratio, device=args.device)
+        metrics = {
+            "split": args.split,
+            "mask_ratio": args.mask_ratio,
+            "loss": m["loss"],
+            "mse_norm": m["mse_norm"].round(5).to_dict(),
+            "rmse": m["rmse"].round(5).to_dict(),
+            "mse_by_frame": [round(float(v), 5) for v in m["mse_by_frame"]],
+        }
+        metrics_path = path.join(out_dir, "metrics.json")
+        with open(metrics_path, "w") as f:
+            json.dump(metrics, f, indent=2)
+        print(f"{args.split} loss {m['loss']:.4f}  (mean predictor ~ 1.0)")
+        print(pd.DataFrame({"mse_norm": m["mse_norm"], "rmse": m["rmse"]}).round(4).to_string())
 
-    Z = embed(enc, data["X_norm"], data["mask"], device=args.device)
-    emb = data["index"].copy()
-    emb["split"] = "excluded"  # rows below min_frames
-    for s, idx in data["splits"].items():
-        emb.loc[idx, "split"] = s
-    emb = pd.concat([emb, pd.DataFrame(Z, columns=[f"z_{i}" for i in range(Z.shape[1])])], axis=1)
-    emb.to_parquet(path.join(out_dir, "embeddings.parquet"), index=False)
-    print(f"saved metrics.json and embeddings.parquet {Z.shape} to {out_dir}")
+        run.summary.update({f"{args.split}_loss": m["loss"],
+                            **{f"mse_norm/{c}": v for c, v in metrics["mse_norm"].items()},
+                            **{f"rmse/{c}": v for c, v in metrics["rmse"].items()}})
+        if not run.disabled:
+            import wandb
+
+            table = wandb.Table(data=[[t / 10, v] for t, v in enumerate(metrics["mse_by_frame"])],
+                                columns=["seconds_after_snap", "mse"])
+            run.log({"mse_by_frame": wandb.plot.line(table, "seconds_after_snap", "mse",
+                                                     title=f"{args.split} reconstruction error by frame")})
+
+        Z = embed(enc, data["X_norm"], data["mask"], device=args.device)
+        emb = data["index"].copy()
+        emb["split"] = "excluded"  # rows below min_frames
+        for s, idx in data["splits"].items():
+            emb.loc[idx, "split"] = s
+        emb = pd.concat([emb, pd.DataFrame(Z, columns=[f"z_{i}" for i in range(Z.shape[1])])], axis=1)
+        emb_path = path.join(out_dir, "embeddings.parquet")
+        emb.to_parquet(emb_path, index=False)
+        print(f"saved metrics.json and embeddings.parquet {Z.shape} to {out_dir}")
+
+        art = log_artifact(run, EMB_ARTIFACT, "embeddings", [emb_path, metrics_path],
+                           metadata={"model_artifact": model_art, "split": args.split,
+                                     f"{args.split}_loss": m["loss"], "embed_dim": Z.shape[1]})
+        if art is not None:
+            print(f"logged artifact {art.name}")
+    finally:
+        run.finish()
 
 
 if __name__ == "__main__":
