@@ -1,0 +1,12 @@
+# Core analysis
+numpy
+pandas
+pyarrow
+scipy
+scikit-learn
+matplotlib
+joblib
+kagglehub
+# Models / tracking
+torch
+wandb
